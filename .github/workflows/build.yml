@@ -1,0 +1,89 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Theos
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/theos
+          key: theos-${{ runner.os }}-v2
+
+      - name: Install Theos + iOS SDK
+        run: |
+          set -e
+          if [ ! -d "$HOME/theos" ]; then
+            export GIT_CLONE_PROTECTION_ACTIVE=false
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos" || \
+            git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          fi
+          mkdir -p "$HOME/theos/sdks"
+          if [ ! -d "$HOME/theos/sdks/iPhoneOS16.5.sdk" ]; then
+            curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip || \
+            curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/master.zip
+            unzip -qo /tmp/sdks.zip -d /tmp/theos-sdks
+            cp -R /tmp/theos-sdks/sdks-master/iPhoneOS*.sdk "$HOME/theos/sdks/" 2>/dev/null || true
+          fi
+          ls -1 "$HOME/theos/sdks" | head
+
+      - name: Show environment
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
+          echo "THEOS=$THEOS"
+          which ldid || true
+          ls "$THEOS/toolchain" || true
+
+      - name: Build
+        run: |
+          set -o pipefail
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:/usr/local/bin:$PATH"
+          make clean || true
+          make FINALPACKAGE=1 2>&1 | tee build.log
+
+      - name: Sign dylib
+        run: |
+          set -e
+          export THEOS="$HOME/theos"
+          DYLIB=$(find . -name 'WATranslate.dylib' -not -path './dist/*' | head -1)
+          echo "found: $DYLIB"
+          mkdir -p dist
+          cp -f "$DYLIB" dist/WATranslate.dylib
+          LDID=$(command -v ldid || echo "$THEOS/bin/ldid")
+          if [ -x "$LDID" ]; then
+            "$LDID" -S dist/WATranslate.dylib && echo "signed ok"
+          else
+            echo "ldid not found, trying platform binary"
+            /usr/bin/codesign --force --sign - dist/WATranslate.dylib || true
+          fi
+          file dist/WATranslate.dylib || true
+          ls -la dist/
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: WATranslate-dylib
+          path: dist/WATranslate.dylib
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
